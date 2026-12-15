@@ -6,6 +6,7 @@ require "active_support/core_ext/numeric"
 
 require_relative 'twitter_ads/util'
 require_relative 'twitter_ads/card'
+require_relative 'twitter_ads/bearer_access_token'
 
 module Embulk
   module Input
@@ -18,6 +19,9 @@ module Embulk
       MAX_SLEEP_SEC_NUMBER = 1200
 
       ADS_API_VERSION = 12
+
+      OAUTH1_API_BASE_URL = "https://ads-api.twitter.com".freeze
+      OAUTH1_PARAMS = ["consumer_key", "consumer_secret", "oauth_token", "oauth_token_secret"].freeze
 
       # Error codes and responses
       # @see https://developer.twitter.com/en/docs/twitter-ads-api/response-codes
@@ -46,11 +50,7 @@ module Embulk
         # configuration code:
         entity = config.param("entity", :string).upcase
         optional_if_card = entity == "CARD" ? { default: nil } : {}
-        task = {
-          "consumer_key" => config.param("consumer_key", :string),
-          "consumer_secret" => config.param("consumer_secret", :string),
-          "oauth_token" => config.param("oauth_token", :string),
-          "oauth_token_secret" => config.param("oauth_token_secret", :string),
+        task = auth_task(config).merge(
           "account_id" => config.param("account_id", :string),
           "entity" => entity,
           "metric_groups" => config.param("metric_groups", :array, **optional_if_card)&.map(&:upcase),
@@ -64,7 +64,7 @@ module Embulk
           "entity_timezone" => config.param("entity_timezone", :string, default: nil),
           "columns" => config.param("columns", :array),
           "request_entities_limit" => config.param("request_entities_limit", :integer, default: 1000),
-        }
+        )
 
         columns = []
         task["columns"].each_with_index do |column, i|
@@ -72,6 +72,29 @@ module Embulk
         end
 
         resume(task, columns, 1, &control)
+      end
+
+      # X retires OAuth 1.0a for the Ads API on 2027-03-31, so OAuth 2.0 is supported as well.
+      # `access_token_file` selects OAuth 2.0. Without it, the OAuth 1.0a parameters are required
+      # as before.
+      # @see https://docs.x.com/x-ads-api/fundamentals/making-authenticated-requests
+      def self.auth_task(config)
+        access_token_file = config.param("access_token_file", :string, default: nil)
+        # A blank value counts as not given. Embulk passes `access_token_file:` with no value (null
+        # in YAML) as an empty string, which must not turn an OAuth 1.0a config into OAuth 2.0.
+        access_token_file = nil if access_token_file.to_s.strip.empty?
+        if access_token_file
+          return { "access_token_file" => access_token_file }
+        end
+
+        task = {}
+        OAUTH1_PARAMS.each { |name| task[name] = config.param(name, :string, default: nil) }
+        missing = OAUTH1_PARAMS.select { |name| task[name].nil? }
+        unless missing.empty?
+          raise Embulk::ConfigError.new("Either access_token_file (OAuth 2.0) or all of #{OAUTH1_PARAMS.join(', ')} (OAuth 1.0a) " \
+                                "is required. Missing: #{missing.join(', ')}")
+        end
+        task
       end
 
       def self.resume(task, columns, count, &control)
@@ -218,6 +241,7 @@ module Embulk
 
       def init
         # initialization code:
+        @access_token_file = task["access_token_file"]
         @consumer_key = task["consumer_key"]
         @consumer_secret = task["consumer_secret"]
         @oauth_token = task["oauth_token"]
@@ -342,8 +366,16 @@ module Embulk
         return task_report
       end
 
+      # Returns an object that sends a request with `request(http_method, path)`. The object decides the
+      # host, because X documents OAuth 2.0 for the Ads API on ads-api.x.com.
       def get_access_token
-        consumer = OAuth::Consumer.new(@consumer_key, @consumer_secret, site: "https://ads-api.twitter.com", scheme: :header)
+        if @access_token_file
+          Embulk.logger.info "Authenticating with OAuth 2.0 (access_token_file)"
+          return BearerAccessToken.new(access_token_file: @access_token_file, logger: Embulk.logger)
+        end
+
+        Embulk.logger.info "Authenticating with OAuth 1.0a"
+        consumer = OAuth::Consumer.new(@consumer_key, @consumer_secret, site: OAUTH1_API_BASE_URL, scheme: :header)
         OAuth::AccessToken.from_hash(consumer, oauth_token: @oauth_token, oauth_token_secret: @oauth_token_secret)
       end
 
@@ -353,8 +385,8 @@ module Embulk
           arg = {count: @request_entities_limit}
           arg[:cursor] = cursor if cursor
           query = arg.to_query
-          url = "https://ads-api.twitter.com/#{ADS_API_VERSION}/accounts/#{@account_id}/#{entity_plural(@entity).downcase}?#{query}"
-          url = "https://ads-api.twitter.com/#{ADS_API_VERSION}/accounts/#{@account_id}?#{query}" if @entity == "ACCOUNT"
+          url = "/#{ADS_API_VERSION}/accounts/#{@account_id}/#{entity_plural(@entity).downcase}?#{query}"
+          url = "/#{ADS_API_VERSION}/accounts/#{@account_id}?#{query}" if @entity == "ACCOUNT"
           response = access_token.request(:get, url)
           if ERRORS["#{response.code}"].present?
             Embulk.logger.error "#{response.body}"
@@ -444,7 +476,7 @@ module Embulk
           }
           
           Embulk.logger.info "Creating async job for entity_ids: #{entity_ids.join(',')}"
-          response = access_token.request(:post, "https://ads-api.twitter.com/#{ADS_API_VERSION}/stats/jobs/accounts/#{@account_id}?#{URI.encode_www_form(params)}")
+          response = access_token.request(:post, "/#{ADS_API_VERSION}/stats/jobs/accounts/#{@account_id}?#{URI.encode_www_form(params)}")
           
           if ERRORS["#{response.code}"].present?
             Embulk.logger.error "#{response.body}"
@@ -504,7 +536,7 @@ module Embulk
           begin
             # Ensure job_id is properly URL encoded
             encoded_job_id = URI.encode_www_form_component(job_id.to_s)
-            response = access_token.request(:get, "https://ads-api.twitter.com/#{ADS_API_VERSION}/stats/jobs/accounts/#{@account_id}?job_ids=#{encoded_job_id}")
+            response = access_token.request(:get, "/#{ADS_API_VERSION}/stats/jobs/accounts/#{@account_id}?job_ids=#{encoded_job_id}")
             
             if ERRORS["#{response.code}"].present?
               Embulk.logger.error "#{response.body}"
