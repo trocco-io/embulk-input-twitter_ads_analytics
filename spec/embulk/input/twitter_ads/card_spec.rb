@@ -1,6 +1,8 @@
 require 'embulk/input/twitter_ads/card'
+require 'embulk/input/twitter_ads/bearer_access_token'
 require 'webmock/rspec'
 require "oauth"
+require 'tempfile'
 
 RSpec.describe Embulk::Input::TwitterAds::Card do
   let(:access_token) do
@@ -111,6 +113,26 @@ RSpec.describe Embulk::Input::TwitterAds::Card do
           }
         ]
         is_expected.to eq(expecteds)
+      end
+    end
+
+    context 'with an OAuth 2.0 access token' do
+      let(:access_token_file) { Tempfile.new('access_token') }
+      let(:access_token) do
+        Embulk::Input::TwitterAds::BearerAccessToken.new(access_token_file: access_token_file.path, logger: logger)
+      end
+
+      before do
+        File.write(access_token_file.path, 'bearer-token')
+        stub_request(:get, "https://ads-api.x.com/12/accounts/account_id/cards?include_legacy_cards=true").
+          with(headers: { 'Authorization' => 'Bearer bearer-token' }).
+          to_return(status: 200, body: {"next_cursor"=>nil, "data"=>[{"id"=>"0"}]}.to_json)
+      end
+
+      after { access_token_file.close! }
+
+      it 'fetches the cards from ads-api.x.com' do
+        is_expected.to eq([{"id"=>"0"}])
       end
     end
 

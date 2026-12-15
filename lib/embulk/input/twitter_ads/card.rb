@@ -41,7 +41,7 @@ module Embulk
               response = with_retry(logger: logger) do
                 args = { include_legacy_cards: true }
                 args[:cursor] = cursor if cursor
-                url = "https://ads-api.twitter.com/#{api_version}/accounts/#{account_id}/cards?#{args.to_query}"
+                url = "/#{api_version}/accounts/#{account_id}/cards?#{args.to_query}"
                 access_token.request(:get, url)
               end
               response_json = JSON.parse(response.body)
